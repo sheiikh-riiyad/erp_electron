@@ -19,9 +19,11 @@
     "package": "electron-forge package",
     "make": "electron-forge make",
     "release": "electron-forge release",
+    "test": "node --test",
     "lint": "echo \"No linting configured\""
   },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
     "electron-squirrel-startup": "^1.0.1"
   },
   "devDependencies": {
