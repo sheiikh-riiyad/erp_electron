@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
-    "electron-squirrel-startup": "^1.0.1"
+    "electron-squirrel-startup": "^1.0.1" 
   },
   "devDependencies": {
     "@electron-forge/cli": "^8.0.1",
