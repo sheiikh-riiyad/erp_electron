@@ -177,6 +177,20 @@ function createDatabase(databasePath) {
       db.pragma('user_version = 7');
     })();
   }
+  if (schemaVersion < 8) {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS license_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          license_code TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          activated_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        );
+      `);
+      db.pragma('user_version = 8');
+    })();
+  }
 
   seedDatabase(db);
   return createRepository(db);
@@ -223,6 +237,26 @@ function createRepository(db) {
   const allRows = (sql, ...args) => db.prepare(sql).all(...args);
   const oneRow = (sql, ...args) => db.prepare(sql).get(...args);
   const execute = (sql, ...args) => db.prepare(sql).run(...args);
+
+  function getLicenseState() {
+    return oneRow('SELECT license_code, payload, activated_at, expires_at FROM license_state WHERE id = 1') || null;
+  }
+
+  function saveLicenseState({ licenseCode, payload, activatedAt, expiresAt }) {
+    execute(
+      `INSERT INTO license_state (id, license_code, payload, activated_at, expires_at)
+       VALUES (1, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         license_code = excluded.license_code,
+         payload = excluded.payload,
+         activated_at = excluded.activated_at,
+         expires_at = excluded.expires_at`,
+      licenseCode,
+      payload,
+      activatedAt,
+      expiresAt,
+    );
+  }
 
   function getBusinessLists() {
     const expenses = allRows(
@@ -900,8 +934,9 @@ function createRepository(db) {
         : { moneyIn: 0, moneyOut: 0 };
     const transactions = isAllAccounts
       ? allRows(
-        `SELECT p.id, p.payment_date AS date, p.party_name AS details, p.reference,
-                p.direction, p.amount, m.name AS payment_method
+        `SELECT p.id, p.payment_date AS date, p.party_name AS details, p.reference, p.notes,
+                p.payment_method_id AS paymentMethodId, p.direction, p.amount, m.name AS payment_method,
+                (p.sale_id IS NULL AND p.purchase_id IS NULL AND p.paddy_entry_id IS NULL AND p.expense_id IS NULL AND p.employee_id IS NULL) AS isStandalone
          FROM payments p JOIN payment_methods m ON m.id = p.payment_method_id
          WHERE p.company_id = ?
          ORDER BY p.payment_date DESC, p.id DESC`,
@@ -910,8 +945,9 @@ function createRepository(db) {
       : selectedAccountId === null
         ? []
         : allRows(
-          `SELECT p.id, p.payment_date AS date, p.party_name AS details, p.reference,
-                  p.direction, p.amount, m.name AS payment_method
+          `SELECT p.id, p.payment_date AS date, p.party_name AS details, p.reference, p.notes,
+                  p.payment_method_id AS paymentMethodId, p.direction, p.amount, m.name AS payment_method,
+                  (p.sale_id IS NULL AND p.purchase_id IS NULL AND p.paddy_entry_id IS NULL AND p.expense_id IS NULL AND p.employee_id IS NULL) AS isStandalone
            FROM payments p JOIN payment_methods m ON m.id = p.payment_method_id
            WHERE p.company_id = ? AND p.payment_method_id = ?
            ORDER BY p.payment_date DESC, p.id DESC`,
@@ -1019,7 +1055,8 @@ function createRepository(db) {
 
     const paymentEntries = allRows(
       `SELECT payment_date AS date, 'Salary payment' AS type, party_name AS details,
-              reference, 0 AS salaryAmount, amount AS paymentAmount, id AS sort_id, 2 AS source_order
+              reference, notes, id AS paymentId, employee_id AS employeeId, payment_method_id AS paymentMethodId,
+              0 AS salaryAmount, amount AS paymentAmount, id AS sort_id, 2 AS source_order
        FROM payments WHERE company_id = ? AND employee_id = ? AND direction = 'out'`,
       COMPANY_ID,
       employeeId,
@@ -1057,6 +1094,270 @@ function createRepository(db) {
       notes: payload.notes,
       relation: { employeeId },
     });
+  }
+
+  function updateTransaction(registerType, recordIdValue, payload = {}) {
+    const id = requireId(recordIdValue, 'Transaction');
+    const date = requireDate(payload.date, 'Date');
+    const reference = requireText(payload.reference ?? '', 'Reference number', { optional: true, max: 150 });
+    const notes = requireText(payload.notes ?? '', 'Notes', { optional: true, max: 2000 });
+    const update = db.transaction(() => {
+      if (registerType === 'salary') {
+        const amount = requireNumber(payload.amount, 'Amount', { min: 0.01 });
+        const paymentMethodId = getValidPaymentMethod(payload.paymentMethodId).id;
+        const employeeId = requireId(payload.employeeId, 'Employee');
+        const employee = oneRow('SELECT id, name FROM employees WHERE id = ? AND company_id = ?', employeeId, COMPANY_ID);
+        if (!employee) throw new Error('The selected employee was not found.');
+        const row = oneRow('SELECT id FROM payments WHERE id = ? AND company_id = ? AND employee_id IS NOT NULL', id, COMPANY_ID);
+        if (!row) throw new Error('The salary payment was not found.');
+        execute('UPDATE payments SET payment_date = ?, reference = ?, notes = ?, amount = ?, payment_method_id = ?, employee_id = ?, party_name = ? WHERE id = ?',
+          date, reference, notes, amount, paymentMethodId, employeeId, employee.name, id);
+        return { id };
+      }
+      if (registerType === 'payment') {
+        const amount = requireNumber(payload.amount, 'Amount', { min: 0.01 });
+        const paymentMethodId = getValidPaymentMethod(payload.paymentMethodId).id;
+        const direction = payload.direction === 'in' || payload.direction === 'out' ? payload.direction : null;
+        if (!direction) throw new Error('Payment direction is invalid.');
+        const partyName = requireText(payload.partyName, 'Party name', { max: 150 });
+        const row = oneRow(`SELECT id FROM payments WHERE id = ? AND company_id = ? AND sale_id IS NULL
+          AND purchase_id IS NULL AND paddy_entry_id IS NULL AND expense_id IS NULL AND employee_id IS NULL`, id, COMPANY_ID);
+        if (!row) throw new Error('The standalone payment was not found.');
+        execute('UPDATE payments SET payment_date = ?, reference = ?, notes = ?, amount = ?, payment_method_id = ?, direction = ?, party_name = ? WHERE id = ?',
+          date, reference, notes, amount, paymentMethodId, direction, partyName, id);
+        return { id };
+      }
+      if (registerType === 'sales') {
+        const current = oneRow('SELECT id FROM sales WHERE id = ? AND company_id = ?', id, COMPANY_ID);
+        if (!current) throw new Error('The sale was not found.');
+        if (!Array.isArray(payload.items) || payload.items.length === 0) throw new Error('A sale needs at least one item.');
+        const customerName = requireText(payload.customerName ?? '', 'Customer name', { optional: true, max: 150 });
+        const items = payload.items.map((item) => {
+          if (item.type !== 'product' && item.type !== 'service') throw new Error('Choose a product or service for every sale item.');
+          const itemId = requireId(item.itemId, 'Sale item');
+          const table = item.type === 'product' ? 'products' : 'services';
+          const catalog = oneRow(`SELECT id, name, unit FROM ${table} WHERE id = ? AND company_id = ?`, itemId, COMPANY_ID);
+          if (!catalog) throw new Error('A selected sale item is not available.');
+          const quantity = requireNumber(item.quantity, 'Quantity', { min: 0.000001 });
+          const unitPrice = requireNumber(item.unitPrice, 'Unit price');
+          return { ...catalog, type: item.type, quantity, unitPrice, total: Math.round(quantity * unitPrice * 100) / 100,
+            saleItemId: item.saleItemId == null ? null : requireId(item.saleItemId, 'Sale item') };
+        });
+        const total = Math.round(items.reduce((sum, item) => sum + item.total, 0) * 100) / 100;
+        const amountPaid = requireNumber(payload.amountPaid ?? 0, 'Amount received', { min: 0 });
+        if (amountPaid > total) throw new Error('Amount received cannot exceed the sale total.');
+        let customerId = null;
+        if (customerName) {
+          execute('INSERT OR IGNORE INTO customers (company_id, name) VALUES (?, ?)', COMPANY_ID, customerName);
+          customerId = oneRow('SELECT id FROM customers WHERE company_id = ? AND name = ? COLLATE NOCASE', COMPANY_ID, customerName).id;
+        }
+        execute('UPDATE sales SET customer_id = ?, customer_name = ?, sale_date = ?, reference = ?, notes = ?, total = ? WHERE id = ?',
+          customerId, customerName, date, reference, notes, total, id);
+        const savedIds = [];
+        for (const item of items) {
+          const existing = item.saleItemId && oneRow('SELECT id FROM sale_items WHERE id = ? AND sale_id = ?', item.saleItemId, id);
+          const values = [item.type, item.type === 'product' ? item.id : null, item.type === 'service' ? item.id : null,
+            item.name, item.unit, item.quantity, item.unitPrice, item.total];
+          if (existing) {
+            execute(`UPDATE sale_items SET item_type = ?, product_id = ?, service_id = ?, item_name = ?, unit = ?, quantity = ?, unit_price = ?, line_total = ? WHERE id = ?`,
+              ...values, existing.id);
+            savedIds.push(existing.id);
+          } else {
+            const result = execute(`INSERT INTO sale_items (sale_id, item_type, product_id, service_id, item_name, unit, quantity, unit_price, line_total)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, ...values);
+            savedIds.push(result.lastInsertRowid);
+          }
+        }
+        for (const item of allRows('SELECT id FROM sale_items WHERE sale_id = ?', id)) {
+          if (!savedIds.includes(item.id)) execute('DELETE FROM sale_items WHERE id = ?', item.id);
+        }
+        const methodId = amountPaid > 0 ? getValidPaymentMethod(payload.paymentMethodId).id : null;
+        const payments = allRows('SELECT id FROM payments WHERE sale_id = ? AND direction = ?', id, 'in');
+        if (amountPaid === 0) execute("DELETE FROM payments WHERE sale_id = ? AND direction = 'in'", id);
+        else if (payments.length) {
+          execute('UPDATE payments SET amount = ?, payment_method_id = ?, payment_date = ?, reference = ?, notes = ?, party_name = ? WHERE id = ?',
+            amountPaid, methodId, date, reference, notes, customerName, payments[0].id);
+          payments.slice(1).forEach((payment) => execute('DELETE FROM payments WHERE id = ?', payment.id));
+        } else createPaymentRecord({ direction: 'in', partyName: customerName, amount: amountPaid, paymentMethodId: methodId,
+          paymentDate: date, reference, notes, relation: { saleId: id } });
+        return { id, total };
+      }
+      if (registerType === 'purchases') {
+        const current = oneRow('SELECT id FROM purchases WHERE id = ? AND company_id = ?', id, COMPANY_ID);
+        if (!current) throw new Error('The purchase was not found.');
+        if (!Array.isArray(payload.items) || payload.items.length === 0) throw new Error('A purchase needs at least one item.');
+        const supplierId = requireId(payload.supplierId, 'Supplier');
+        const supplier = oneRow('SELECT id, name FROM suppliers WHERE id = ? AND company_id = ?', supplierId, COMPANY_ID);
+        if (!supplier) throw new Error('The selected supplier is not available.');
+        const category = requireText(payload.category, 'Purchase category', { max: 100 });
+        const items = payload.items.map((item) => ({
+          productName: requireText(item.productName, 'Product name', { max: 150 }),
+          description: requireText(item.description ?? '', 'Description', { optional: true, max: 1000 }),
+          quantity: requireNumber(item.quantity, 'Quantity', { min: 0.000001 }),
+          unitCost: requireNumber(item.unitCost, 'Unit cost'),
+          purchaseItemId: item.purchaseItemId == null ? null : requireId(item.purchaseItemId, 'Purchase item'),
+        })).map((item) => ({ ...item, total: Math.round(item.quantity * item.unitCost * 100) / 100 }));
+        const total = Math.round(items.reduce((sum, item) => sum + item.total, 0) * 100) / 100;
+        const amountPaid = requireNumber(payload.amountPaid ?? 0, 'Amount paid', { min: 0 });
+        if (amountPaid > total) throw new Error('Amount paid cannot exceed the purchase total.');
+        execute('UPDATE purchases SET supplier_id = ?, category = ?, purchase_date = ?, reference = ?, notes = ?, total = ? WHERE id = ?',
+          supplierId, category, date, reference, notes, total, id);
+        const savedIds = [];
+        for (const item of items) {
+          execute('INSERT OR IGNORE INTO products (company_id, name) VALUES (?, ?)', COMPANY_ID, item.productName);
+          const product = oneRow('SELECT id FROM products WHERE company_id = ? AND name = ? COLLATE NOCASE', COMPANY_ID, item.productName);
+          const existing = item.purchaseItemId && oneRow('SELECT id FROM purchase_items WHERE id = ? AND purchase_id = ?', item.purchaseItemId, id);
+          if (existing) {
+            execute('UPDATE purchase_items SET product_id = ?, product_name = ?, description = ?, quantity = ?, unit_cost = ?, line_total = ? WHERE id = ?',
+              product.id, item.productName, item.description, item.quantity, item.unitCost, item.total, existing.id);
+            savedIds.push(existing.id);
+          } else {
+            const result = execute('INSERT INTO purchase_items (purchase_id, product_id, product_name, description, quantity, unit_cost, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              id, product.id, item.productName, item.description, item.quantity, item.unitCost, item.total);
+            savedIds.push(result.lastInsertRowid);
+          }
+          const itemRowId = existing ? existing.id : savedIds[savedIds.length - 1];
+          if (Array.isArray(item.attachments)) {
+            const retainedAttachmentIds = [];
+            for (const attachment of item.attachments) {
+              if (attachment.id != null) {
+                const attachmentId = requireId(attachment.id, 'Attachment');
+                const existingAttachment = oneRow('SELECT id FROM purchase_attachments WHERE id = ? AND purchase_item_id = ?', attachmentId, itemRowId);
+                if (!existingAttachment) throw new Error('A selected attachment is no longer available.');
+                retainedAttachmentIds.push(attachmentId);
+                continue;
+              }
+              const fileName = requireText(attachment.name, 'Attachment name', { max: 255 });
+              const mimeType = requireText(attachment.mimeType, 'Attachment type', { max: 100 });
+              const allowedType = mimeType.startsWith('image/') || mimeType.startsWith('video/') || mimeType === 'application/pdf';
+              if (!allowedType || typeof attachment.dataBase64 !== 'string'
+                || attachment.dataBase64.length > Math.ceil(10 * 1024 * 1024 * 4 / 3) + 8) {
+                throw new Error('Attachments must be images, videos, or PDF files up to 10 MB each.');
+              }
+              const data = Buffer.from(attachment.dataBase64, 'base64');
+              if (!data.length || data.length > 10 * 1024 * 1024) throw new Error('Each attachment must be 10 MB or smaller.');
+              const result = execute('INSERT INTO purchase_attachments (purchase_item_id, file_name, mime_type, data) VALUES (?, ?, ?, ?)',
+                itemRowId, fileName, mimeType, data);
+              retainedAttachmentIds.push(result.lastInsertRowid);
+            }
+            for (const attachment of allRows('SELECT id FROM purchase_attachments WHERE purchase_item_id = ?', itemRowId)) {
+              if (!retainedAttachmentIds.includes(attachment.id)) execute('DELETE FROM purchase_attachments WHERE id = ?', attachment.id);
+            }
+          }
+        }
+        for (const item of allRows('SELECT id FROM purchase_items WHERE purchase_id = ?', id)) {
+          if (!savedIds.includes(item.id)) execute('DELETE FROM purchase_items WHERE id = ?', item.id);
+        }
+        const payments = allRows('SELECT id FROM payments WHERE purchase_id = ? AND direction = ?', id, 'out');
+        if (amountPaid === 0) execute("DELETE FROM payments WHERE purchase_id = ? AND direction = 'out'", id);
+        else if (payments.length) {
+          execute('UPDATE payments SET amount = ?, payment_method_id = ?, payment_date = ?, reference = ?, notes = ?, party_name = ? WHERE id = ?',
+            amountPaid, getValidPaymentMethod(payload.paymentMethodId).id, date, reference, notes, supplier.name, payments[0].id);
+          payments.slice(1).forEach((payment) => execute('DELETE FROM payments WHERE id = ?', payment.id));
+        } else createPaymentRecord({ direction: 'out', partyName: supplier.name, amount: amountPaid,
+          paymentMethodId: payload.paymentMethodId, paymentDate: date, reference, notes, relation: { purchaseId: id } });
+        return { id, total };
+      }
+      if (registerType === 'paddy') {
+        const current = oneRow('SELECT id FROM paddy_entries WHERE id = ? AND company_id = ?', id, COMPANY_ID);
+        if (!current) throw new Error('The paddy entry was not found.');
+        const supplierId = requireId(payload.supplierId, 'Supplier');
+        const supplier = oneRow('SELECT id, name FROM suppliers WHERE id = ? AND company_id = ?', supplierId, COMPANY_ID);
+        if (!supplier) throw new Error('The selected supplier is not available.');
+        const variety = requireText(payload.variety, 'Variety or grade', { max: 150 });
+        const quantity = requireNumber(payload.quantity, 'Quantity', { min: 0.000001 });
+        const unit = requireText(payload.unit, 'Unit', { max: 40 });
+        const rate = requireNumber(payload.rate, 'Rate per unit');
+        const total = Math.round(quantity * rate * 100) / 100;
+        if (!Array.isArray(payload.packages) || !payload.packages.length) throw new Error('Add at least one package category.');
+        const packages = payload.packages.map((item) => ({ category: requireText(item.category, 'Package category', { max: 50 }),
+          quantity: requireNumber(item.quantity, 'Package quantity', { min: 0.000001 }) }));
+        const amountReceived = requireNumber(payload.amountReceived ?? 0, 'Amount received', { min: 0 });
+        if (amountReceived > total) throw new Error('Amount received cannot exceed the paddy entry total.');
+        execute('UPDATE paddy_entries SET supplier_id = ?, purchase_date = ?, reference = ?, variety = ?, quantity = ?, unit = ?, rate = ?, total = ?, notes = ? WHERE id = ?',
+          supplierId, date, reference, variety, quantity, unit, rate, total, notes, id);
+        execute('DELETE FROM paddy_entry_packages WHERE paddy_entry_id = ?', id);
+        packages.forEach((item) => execute('INSERT INTO paddy_entry_packages (paddy_entry_id, category, quantity) VALUES (?, ?, ?)', id, item.category, item.quantity));
+        const payments = allRows("SELECT id FROM payments WHERE paddy_entry_id = ? AND direction = 'in'", id);
+        if (amountReceived === 0) execute("DELETE FROM payments WHERE paddy_entry_id = ? AND direction = 'in'", id);
+        else if (payments.length) {
+          execute('UPDATE payments SET amount = ?, payment_method_id = ?, payment_date = ?, reference = ?, notes = ?, party_name = ? WHERE id = ?',
+            amountReceived, getValidPaymentMethod(payload.paymentMethodId).id, date, reference, notes, supplier.name, payments[0].id);
+          payments.slice(1).forEach((payment) => execute('DELETE FROM payments WHERE id = ?', payment.id));
+        } else createPaymentRecord({ direction: 'in', partyName: supplier.name, amount: amountReceived,
+          paymentMethodId: payload.paymentMethodId, paymentDate: date, reference, notes, relation: { paddyEntryId: id } });
+        return { id, total };
+      }
+      if (registerType === 'expenses') {
+        const current = oneRow('SELECT id FROM expenses WHERE id = ? AND company_id = ?', id, COMPANY_ID);
+        if (!current) throw new Error('The expense was not found.');
+        const reasonId = requireId(payload.reasonId, 'Expense reason');
+        const reason = oneRow(`SELECT r.id, r.name FROM expense_reasons r JOIN expense_categories c ON c.id = r.category_id
+          WHERE r.id = ? AND r.is_active = 1 AND c.company_id = ? AND c.is_active = 1`, reasonId, COMPANY_ID);
+        if (!reason) throw new Error('The selected expense reason is not available.');
+        const amount = requireNumber(payload.amount, 'Amount', { min: 0.01 });
+        execute('UPDATE expenses SET reason_id = ?, expense_date = ?, reference = ?, notes = ?, amount = ? WHERE id = ?', reasonId, date, reference, notes, amount, id);
+        execute('UPDATE payments SET payment_date = ?, reference = ?, notes = ?, amount = ?, payment_method_id = ?, party_name = ? WHERE expense_id = ?',
+          date, reference, notes, amount, getValidPaymentMethod(payload.paymentMethodId).id, reason.name, id);
+        return { id, total: amount };
+      }
+      let table;
+      let dateColumn;
+      if (registerType === 'sales') [table, dateColumn] = ['sales', 'sale_date'];
+      else if (registerType === 'purchases') [table, dateColumn] = ['purchases', 'purchase_date'];
+      else if (registerType === 'paddy') [table, dateColumn] = ['paddy_entries', 'purchase_date'];
+      else if (registerType === 'expenses') [table, dateColumn] = ['expenses', 'expense_date'];
+      else throw new Error('This transaction cannot be edited here.');
+
+      const current = oneRow(`SELECT id FROM ${table} WHERE id = ? AND company_id = ?`, id, COMPANY_ID);
+      if (!current) throw new Error('The transaction was not found.');
+      if (registerType === 'expenses') {
+        const amount = requireNumber(payload.amount, 'Amount', { min: 0.01 });
+        execute(`UPDATE ${table} SET ${dateColumn} = ?, reference = ?, notes = ?, amount = ? WHERE id = ? AND company_id = ?`,
+          date, reference, notes, amount, id, COMPANY_ID);
+        execute('UPDATE payments SET payment_date = ?, reference = ?, notes = ?, amount = ? WHERE expense_id = ?',
+          date, reference, notes, amount, id);
+      } else {
+        execute(`UPDATE ${table} SET ${dateColumn} = ?, reference = ?, notes = ? WHERE id = ? AND company_id = ?`,
+          date, reference, notes, id, COMPANY_ID);
+        const relationColumn = { sales: 'sale_id', purchases: 'purchase_id', paddy: 'paddy_entry_id' }[registerType];
+        execute(`UPDATE payments SET payment_date = ?, reference = ?, notes = ? WHERE ${relationColumn} = ?`, date, reference, notes, id);
+      }
+      return { id };
+    });
+    return update();
+  }
+
+  function deleteTransaction(registerType, recordIdValue) {
+    const id = requireId(recordIdValue, 'Transaction');
+    const remove = db.transaction(() => {
+      if (registerType === 'salary') {
+        const result = execute('DELETE FROM payments WHERE id = ? AND company_id = ? AND employee_id IS NOT NULL', id, COMPANY_ID);
+        if (!result.changes) throw new Error('The salary payment was not found.');
+        return;
+      }
+      if (registerType === 'payment') {
+        const result = execute(`DELETE FROM payments WHERE id = ? AND company_id = ? AND sale_id IS NULL
+          AND purchase_id IS NULL AND paddy_entry_id IS NULL AND expense_id IS NULL AND employee_id IS NULL`, id, COMPANY_ID);
+        if (!result.changes) throw new Error('The standalone payment was not found.');
+        return;
+      }
+      const tables = {
+        sales: ['sales', 'sale_id'],
+        purchases: ['purchases', 'purchase_id'],
+        paddy: ['paddy_entries', 'paddy_entry_id'],
+        expenses: ['expenses', 'expense_id'],
+      };
+      const target = tables[registerType];
+      if (!target) throw new Error('This transaction cannot be deleted here.');
+      const [table, relationColumn] = target;
+      const current = oneRow(`SELECT id FROM ${table} WHERE id = ? AND company_id = ?`, id, COMPANY_ID);
+      if (!current) throw new Error('The transaction was not found.');
+      execute(`DELETE FROM payments WHERE ${relationColumn} = ?`, id);
+      execute(`DELETE FROM ${table} WHERE id = ? AND company_id = ?`, id, COMPANY_ID);
+    });
+    remove();
+    return { id };
   }
 
   function getTransactionRegister(
@@ -1120,25 +1421,25 @@ function createRepository(db) {
         SELECT s.id, s.sale_date AS date,
                COALESCE(NULLIF(s.customer_name, ''), 'Walk-in customer') AS party,
                COALESCE((SELECT group_concat(item_name, ', ') FROM sale_items WHERE sale_id = s.id), 'Sale') AS details,
-               s.reference, s.total,
+               s.reference, s.notes, s.total,
                COALESCE((SELECT SUM(amount) FROM payments WHERE sale_id = s.id AND direction = 'in'), 0) AS paid
         FROM sales s WHERE s.company_id = ?`,
       purchases: `
         SELECT p.id, p.purchase_date AS date, s.name AS party, p.category AS details,
-               p.reference, p.total,
+               p.reference, p.notes, p.total,
                COALESCE((SELECT SUM(amount) FROM payments WHERE purchase_id = p.id AND direction = 'out'), 0) AS paid
         FROM purchases p JOIN suppliers s ON s.id = p.supplier_id
         WHERE p.company_id = ?`,
       paddy: `
         SELECT p.id, p.purchase_date AS date, s.name AS party,
                p.variety || ' · ' || p.quantity || ' ' || p.unit AS details,
-               p.reference, p.total,
+               p.reference, p.notes, p.total,
                COALESCE((SELECT SUM(amount) FROM payments WHERE paddy_entry_id = p.id AND direction = 'in'), 0) AS paid
         FROM paddy_entries p JOIN suppliers s ON s.id = p.supplier_id
         WHERE p.company_id = ?`,
       expenses: `
         SELECT e.id, e.expense_date AS date, c.name AS party, r.name AS details,
-               e.reference, e.amount AS total,
+               e.reference, e.notes, e.amount AS total,
                COALESCE((SELECT SUM(amount) FROM payments WHERE expense_id = e.id AND direction = 'out'), 0) AS paid
         FROM expenses e
         JOIN expense_reasons r ON r.id = e.reason_id
@@ -1191,6 +1492,52 @@ function createRepository(db) {
       ...row,
       balance: Math.round((row.total - row.paid) * 100) / 100,
     }));
+  }
+
+  function getTransactionDetails(registerType, recordIdValue) {
+    const id = requireId(recordIdValue, 'Transaction');
+    const paymentFor = (column, direction) => oneRow(
+      `SELECT amount, payment_method_id AS paymentMethodId FROM payments WHERE ${column} = ? AND direction = ? ORDER BY id LIMIT 1`,
+      id, direction,
+    );
+    if (registerType === 'sales') {
+      const sale = oneRow('SELECT id, customer_name AS customerName, sale_date AS date, reference, notes, total FROM sales WHERE id = ? AND company_id = ?', id, COMPANY_ID);
+      if (!sale) throw new Error('The sale was not found.');
+      const items = allRows(`SELECT id AS saleItemId, item_type AS type,
+        CASE WHEN item_type = 'product' THEN product_id ELSE service_id END AS itemId,
+        quantity, unit_price AS unitPrice FROM sale_items WHERE sale_id = ? ORDER BY id`, id);
+      const payment = paymentFor('sale_id', 'in');
+      return { ...sale, items, amountPaid: payment?.amount ?? 0, paymentMethodId: payment?.paymentMethodId ?? null };
+    }
+    if (registerType === 'purchases') {
+      const purchase = oneRow(`SELECT p.id, p.supplier_id AS supplierId, p.category, p.purchase_date AS date,
+        p.reference, p.notes, p.total FROM purchases p WHERE p.id = ? AND p.company_id = ?`, id, COMPANY_ID);
+      if (!purchase) throw new Error('The purchase was not found.');
+      const items = allRows(`SELECT id AS purchaseItemId, product_name AS productName, description, quantity,
+        unit_cost AS unitCost FROM purchase_items WHERE purchase_id = ? ORDER BY id`, id).map((item) => ({
+        ...item,
+        attachments: allRows('SELECT id, file_name AS name, mime_type AS mimeType FROM purchase_attachments WHERE purchase_item_id = ? ORDER BY id', item.purchaseItemId),
+      }));
+      const payment = paymentFor('purchase_id', 'out');
+      return { ...purchase, items, amountPaid: payment?.amount ?? 0, paymentMethodId: payment?.paymentMethodId ?? null };
+    }
+    if (registerType === 'paddy') {
+      const entry = oneRow(`SELECT id, supplier_id AS supplierId, purchase_date AS date, reference, notes,
+        variety, quantity, unit, rate, total FROM paddy_entries WHERE id = ? AND company_id = ?`, id, COMPANY_ID);
+      if (!entry) throw new Error('The paddy entry was not found.');
+      const payment = paymentFor('paddy_entry_id', 'in');
+      return { ...entry, packages: allRows('SELECT category, quantity FROM paddy_entry_packages WHERE paddy_entry_id = ? ORDER BY id', id),
+        amountReceived: payment?.amount ?? 0, paymentMethodId: payment?.paymentMethodId ?? null };
+    }
+    if (registerType === 'expenses') {
+      const entry = oneRow(`SELECT e.id, e.reason_id AS reasonId, r.category_id AS categoryId, e.expense_date AS date,
+        e.reference, e.notes, e.amount FROM expenses e JOIN expense_reasons r ON r.id = e.reason_id
+        WHERE e.id = ? AND e.company_id = ?`, id, COMPANY_ID);
+      if (!entry) throw new Error('The expense was not found.');
+      const payment = paymentFor('expense_id', 'out');
+      return { ...entry, paymentMethodId: payment?.paymentMethodId ?? null };
+    }
+    throw new Error('Choose a supported transaction type.');
   }
 
   function getSalesOverview(monthValue) {
@@ -1412,6 +1759,8 @@ function createRepository(db) {
 
   return {
     close,
+    getLicenseState,
+    saveLicenseState,
     getBusinessLists,
     getContacts,
     saveContact,
@@ -1429,11 +1778,14 @@ function createRepository(db) {
     getCashView,
     getDayBook,
     getTransactionRegister,
+    getTransactionDetails,
     getSalesOverview,
     getSupplierLedger,
     getCustomerLedger,
     getEmployeeLedger,
     createEmployeeSalaryPayment,
+    updateTransaction,
+    deleteTransaction,
     getDashboardSummary,
   };
 }

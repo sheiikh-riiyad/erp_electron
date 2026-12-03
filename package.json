@@ -4,6 +4,10 @@
   "version": "1.0.0",
   "private": true,
   "description": "My Electron application description",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sheiikh-riiyad/erp_electron.git"
+  },
   "keywords": [],
   "license": "MIT",
   "author": {
@@ -19,6 +23,7 @@
     "package": "electron-forge package",
     "make": "electron-forge make",
     "release": "electron-forge release",
+    "license:generate": "node scripts/generate-license-code.js",
     "test": "node --test",
     "lint": "echo \"No linting configured\""
   },

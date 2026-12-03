@@ -12,6 +12,14 @@ CREATE TABLE company_profiles (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE license_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  license_code TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  activated_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
 CREATE TABLE suppliers (
   id INTEGER PRIMARY KEY,
   company_id INTEGER NOT NULL REFERENCES companies(id),

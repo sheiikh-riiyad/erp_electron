@@ -30,7 +30,7 @@ const createWindow = () => {
       event.preventDefault();
     }
   });
-  mainWindow.loadURL('http://localhost:3000');
+  mainWindow.loadURL('http://localhost:3000/login');
 
   // Open the DevTools.
   // mainWindow.webContents.openDevTools();
