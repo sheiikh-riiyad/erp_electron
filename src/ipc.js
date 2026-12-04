@@ -40,7 +40,9 @@ function isTrustedSender(event) {
 
   try {
     const url = new URL(frameUrl);
-    return url.protocol === 'http:' && url.hostname === 'localhost' && url.port === '3000';
+    const isDevelopmentFrontend = url.protocol === 'http:' && url.hostname === 'localhost' && url.port === '3000';
+    const isBundledFrontend = url.protocol === 'erp:' && url.hostname === 'app';
+    return isDevelopmentFrontend || isBundledFrontend;
   } catch {
     return false;
   }

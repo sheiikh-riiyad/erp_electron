@@ -1,7 +1,12 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, protocol } = require('electron');
+const fs = require('node:fs');
 const path = require('node:path');
 const { createDatabase } = require('./database');
 const { registerIpcHandlers } = require('./ipc');
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'erp', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+]);
 
 let database;
 let removeIpcHandlers;
@@ -27,11 +32,12 @@ const createWindow = () => {
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url !== 'http://localhost:3000/' && !url.startsWith('http://localhost:3000/')) {
-      event.preventDefault();
-    }
+    const isBundledFrontendUrl = url.startsWith('erp://app/');
+
+    if (!isBundledFrontendUrl) event.preventDefault();
   });
-  mainWindow.loadURL('http://localhost:3000/login');
+
+  mainWindow.loadURL('erp://app/');
 
   // Open the DevTools.
   // mainWindow.webContents.openDevTools();
@@ -41,6 +47,68 @@ const createWindow = () => {
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(() => {
+  const frontendDirectory = path.resolve(app.getAppPath(), 'src', 'frontend');
+  protocol.handle('erp', async (request) => {
+    try {
+      const requestUrl = new URL(request.url);
+      if (requestUrl.hostname !== 'app') return new Response('Not found', { status: 404 });
+
+      const requestPath = decodeURIComponent(requestUrl.pathname);
+      const targetPath = path.resolve(frontendDirectory, `.${requestPath}`);
+      if (targetPath !== frontendDirectory && !targetPath.startsWith(`${frontendDirectory}${path.sep}`)) {
+        return new Response('Not found', { status: 404 });
+      }
+
+      const candidates = [targetPath, path.join(targetPath, 'index.html')];
+      if (!path.extname(targetPath)) candidates.push(`${targetPath}.html`);
+
+      // Next's static export uses relative ./_next URLs. On nested routes those
+      // resolve below the route directory, while the export stores assets at
+      // the frontend root, so also check the root asset folder.
+      const nextAssetPath = requestPath.match(/\/_next\/(.+)$/)?.[1];
+      if (nextAssetPath) {
+        candidates.push(path.join(frontendDirectory, '_next', nextAssetPath));
+      }
+
+      // Next writes exported page payloads into nested __next.<route> folders,
+      // although the browser requests them as one flat .txt filename.
+      const pagePayload = path.basename(requestPath).match(/^__next\.(.+)\.__PAGE__\.txt$/);
+      if (pagePayload) {
+        const routeSegments = pagePayload[1].split('.');
+        const firstRouteSegment = routeSegments.shift();
+        candidates.push(path.join(
+          path.dirname(targetPath),
+          `__next.${firstRouteSegment}`,
+          ...routeSegments,
+          '__PAGE__.txt',
+        ));
+      }
+
+      for (const candidate of candidates) {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          const extension = path.extname(candidate).toLowerCase();
+          const contentType = {
+            '.css': 'text/css; charset=utf-8',
+            '.html': 'text/html; charset=utf-8',
+            '.ico': 'image/x-icon',
+            '.js': 'text/javascript; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.svg': 'image/svg+xml',
+            '.txt': 'text/plain; charset=utf-8',
+            '.woff2': 'font/woff2',
+          }[extension] || 'application/octet-stream';
+          return new Response(await fs.promises.readFile(candidate), {
+            headers: { 'Content-Type': contentType },
+          });
+        }
+      }
+      console.warn(`[frontend] Missing exported file: ${requestPath}`);
+      return new Response('Not found', { status: 404 });
+    } catch {
+      return new Response('Not found', { status: 404 });
+    }
+  });
+
   const databasePath = path.join(app.getPath('userData'), 'erp.sqlite');
   database = createDatabase(databasePath);
   removeIpcHandlers = registerIpcHandlers(ipcMain, database);

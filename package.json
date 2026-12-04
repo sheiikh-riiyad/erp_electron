@@ -18,8 +18,8 @@
   "scripts": {
     "start": "electron-forge start",
     "start:frontend": "npm --prefix ../erp-frontend run dev",
-    "start:electron": "wait-on http://localhost:3000 && nodemon --watch src --ext js,json,sql --exec electron .",
-    "dev": "concurrently \"npm run start:frontend\" \"npm run start:electron\"",
+    "start:electron": "nodemon --watch src --ext js,json,sql --exec electron .",
+    "dev": "npm run start:electron",
     "package": "electron-forge package",
     "make": "electron-forge make",
     "release": "electron-forge release",
